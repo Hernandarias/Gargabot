@@ -119,6 +119,11 @@ namespace Gargabot
 
                 commands.RegisterCommands<UniversalCommandModule>();
                 commands.RegisterCommands<LavalinkCommandModule>();
+                commands.CommandErrored += (s, e) =>
+                {
+                    Console.WriteLine($"Command '{e.Command?.Name ?? "unknown"}' error: {e.Exception}");
+                    return Task.CompletedTask;
+                };
 
                 await Discord.ConnectAsync();
                 AudioService = Services.GetRequiredService<IAudioService>();

@@ -1,4 +1,4 @@
-﻿using DSharpPlus;
+using DSharpPlus;
 using DSharpPlus.CommandsNext;
 using DSharpPlus.CommandsNext.Attributes;
 using DSharpPlus.Entities;
@@ -9,8 +9,11 @@ using Gargabot.Utils;
 using Gargabot.Utils.DiscordUtils;
 using Gargabot.Utils.FMRadioUtils;
 using Gargabot.Utils.LavalinkUtilities;
+using Gargabot.Utils.Spotify;
+using Gargabot.Utils.SpotifyUtils;
 using Gargabot.Utils.Youtube;
 using Lavalink4NET.Clients;
+using Lavalink4NET.Events.Players;
 using Lavalink4NET.Players;
 using Lavalink4NET.Players.Queued;
 using Lavalink4NET.Rest.Entities.Tracks;
@@ -32,6 +35,8 @@ namespace Gargabot.Commands
         private readonly Dictionary<ulong, QueuedLavalinkPlayer> activePlayers = new();
         private readonly Dictionary<ulong, Task> playbackWatchers = new();
 
+        private int playbackEventsRegistered;
+        private const int MaxPlaybackRetries = 2;
         private const int DefaultVolume = 100;
         private const int MinVolume = 0;
         private const int MaxVolume = 200;
@@ -131,13 +136,14 @@ namespace Gargabot.Commands
             }
 
             bool isMusic = false;
+            search = search.Trim();
 
-            if (search.StartsWith("[!music]"))
+            if (search.StartsWith("[!music]", StringComparison.OrdinalIgnoreCase))
             {
-                search = search.Remove(0, 8);
+                search = search.Remove(0, 8).Trim();
                 isMusic = true;
             }
-            else if (search.StartsWith("[!artistradio]") && firstJoin)
+            else if (search.StartsWith("[!artistradio]", StringComparison.OrdinalIgnoreCase) && firstJoin)
             {
                 if (!isSpotifyEnabled())
                 {
@@ -145,16 +151,59 @@ namespace Gargabot.Commands
                     return;
                 }
 
-                search = search.Remove(0, 14);
+                search = search.Remove(0, 14).Trim();
                 Tuple<string, string> artistIdAndTrack = await LavalinkController.getArtistIdAndTrackFromName(search);
 
                 if (artistIdAndTrack.Item1 is not null && artistIdAndTrack.Item2 is not null)
                 {
-                    perServerSession[serverId].ArtistRadioArtistId = artistIdAndTrack.Item1;
-                    search = artistIdAndTrack.Item2;
+                    string artistId = artistIdAndTrack.Item1;
+                    perServerSession[serverId].ArtistRadioArtistId = artistId;
                     perServerSession[serverId].ArtistRadioMode = true;
                     perServerSession[serverId].CurrentRadioHistory = new Dictionary<string, bool>();
                     perServerSession[serverId].RadioSeedVideoId = null;
+                    perServerSession[serverId].ArtistRadioTrackPool.Clear();
+                    perServerSession[serverId].PlayedArtistTracks.Clear();
+                    perServerSession[serverId].ExistingArtistTrackTitles.Clear();
+
+                    var sutils = new SpotifyController(botParams.spotifyCredentials!);
+                    var initialTracks = await sutils.GetInitialArtistTracksAsync(artistId);
+                    if (initialTracks.Count > 0)
+                    {
+                        var firstTrack = initialTracks[0];
+                        search = firstTrack.Url;
+                        perServerSession[serverId].PlayedArtistTracks.Add(firstTrack);
+                        perServerSession[serverId].ExistingArtistTrackTitles.Add(firstTrack.Title.Trim().ToLowerInvariant());
+
+                        for (int i = 1; i < initialTracks.Count; i++)
+                        {
+                            perServerSession[serverId].ArtistRadioTrackPool.Add(initialTracks[i]);
+                            perServerSession[serverId].ExistingArtistTrackTitles.Add(initialTracks[i].Title.Trim().ToLowerInvariant());
+                        }
+                    }
+                    else
+                    {
+                        search = artistIdAndTrack.Item2;
+                    }
+
+                    ulong currentServerId = serverId;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            if (perServerSession.TryGetValue(currentServerId, out var sess) && sess.ArtistRadioMode)
+                            {
+                                var moreTracks = await sutils.GetArtistDiscographyTracksAsync(artistId, sess.ExistingArtistTrackTitles);
+                                lock (sess.ArtistRadioTrackPool)
+                                {
+                                    sess.ArtistRadioTrackPool.AddRange(moreTracks);
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"Error loading artist discography in background: {ex}");
+                        }
+                    });
                 }
                 else
                 {
@@ -169,6 +218,11 @@ namespace Gargabot.Commands
             try
             {
                 tuple = await LavalinkController.loadLavalinkTrack(Program.AudioService, search, isMusic, perServerSession[serverId].Queue.Count);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error loading track for '{search}': {ex}");
+                tuple = new Tuple<List<NewLavalinkTrack>, bool>(new List<NewLavalinkTrack>(), false);
             }
             finally
             {
@@ -384,7 +438,7 @@ namespace Gargabot.Commands
                         }
 
                         string realAudioURL = "";
-                        const int maxRetries = 15;
+                        const int maxRetries = 3;
                         int retryCount = 0;
                         bool success = false;
 
@@ -398,6 +452,7 @@ namespace Gargabot.Commands
                             catch (Exception ex)
                             {
                                 retryCount++;
+                                Console.WriteLine($"Retry {retryCount}/{maxRetries} getting real audio URL for {nlt.Url}: {ex.Message}");
 
                                 if (retryCount >= maxRetries)
                                 {
@@ -420,6 +475,8 @@ namespace Gargabot.Commands
                                         return;
                                     }
                                 }
+
+                                await Task.Delay(300);
                             }
                         }
 
@@ -429,6 +486,11 @@ namespace Gargabot.Commands
                         }
 
                         nlt.Track = await LavalinkController.loadLavalinkTrack(realAudioURL, Program.AudioService, TrackSearchMode.None);
+
+                        if (nlt.Track is null)
+                        {
+                            Console.WriteLine($"Lavalink failed to load resolved audio stream for {nlt.Url} on guild {serverId}.");
+                        }
 
                         if (!perServerSession.TryGetValue(serverId, out var currentSession) || !ReferenceEquals(currentSession, session))
                         {
@@ -497,6 +559,20 @@ namespace Gargabot.Commands
                         }
                     }
 
+                    if (Interlocked.Exchange(ref playbackEventsRegistered, 1) == 0)
+                    {
+                        Program.AudioService.TrackException += HandleTrackException;
+                    }
+
+                    session.IsSkipped = false;
+                    session.PlaybackFailed = false;
+                    session.PlaybackRetries = 0;
+                    session.ResumePosition = TimeSpan.Zero;
+                    if (!string.IsNullOrWhiteSpace(nlt.YoutubeVideoId))
+                    {
+                        Console.WriteLine($"Playing {nlt.FinalTitle} ({nlt.YoutubeVideoId}) on guild {serverId}, itag {YoutubeController.GetItag(nlt.Track.Identifier)}.");
+                    }
+
                     await player.PlayAsync(nlt.Track);
 
                     if (session.Queue.Count > 0 && ReferenceEquals(session.Queue.First!.Value, queuedTrack))
@@ -505,6 +581,7 @@ namespace Gargabot.Commands
                     }
 
                     EnsurePlaybackWatcher(player, serverId, channelId);
+                    TriggerPrefetch(player, serverId, channelId);
                     return;
                 }
 
@@ -523,6 +600,180 @@ namespace Gargabot.Commands
                 {
                     currentSession.IsStartingPlayback = false;
                 }
+            }
+        }
+
+        private void TriggerPrefetch(QueuedLavalinkPlayer player, ulong serverId, ulong channelId)
+        {
+            if (!perServerSession.TryGetValue(serverId, out var session))
+                return;
+
+            try
+            {
+                session.PrefetchCts?.Cancel();
+                session.PrefetchCts?.Dispose();
+            }
+            catch { }
+
+            session.PrefetchCts = new CancellationTokenSource();
+            var token = session.PrefetchCts.Token;
+            session.PrefetchedNextTrack = null;
+
+            session.PrefetchTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(1500, token);
+                    if (token.IsCancellationRequested) return;
+
+                    if (!perServerSession.TryGetValue(serverId, out var currentSession) || !ReferenceEquals(currentSession, session))
+                        return;
+
+                    NewLavalinkTrack? nextToPrefetch = null;
+
+                    if (session.Queue.Count > 0)
+                    {
+                        var queuedTrack = session.Queue.First!.Value;
+                        if (queuedTrack.Track is null)
+                        {
+                            nextToPrefetch = queuedTrack;
+                            if (RegexUtils.matchSpotifySongUrl(nextToPrefetch.Url))
+                            {
+                                var tuple = await LavalinkController.loadLavalinkTrack(Program.AudioService, nextToPrefetch.Url, true, session.Queue.Count);
+                                if (tuple.Item1.Count > 0)
+                                {
+                                    nextToPrefetch = tuple.Item1[0];
+                                    if (session.Queue.Count > 0 && ReferenceEquals(session.Queue.First!.Value, queuedTrack))
+                                    {
+                                        session.Queue.First!.Value = nextToPrefetch;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else if (session.ArtistRadioMode)
+                    {
+                        nextToPrefetch = await LavalinkController.getNextArtistRadioTrackFromPool(Program.AudioService, session);
+                    }
+                    else if (session.RadioMode)
+                    {
+                        string videoId = session.RadioSeedVideoId ?? "";
+                        if (string.IsNullOrWhiteSpace(videoId) && session.LastTrackPlayed is not null && !string.IsNullOrWhiteSpace(session.LastTrackPlayed.YoutubeVideoId))
+                        {
+                            videoId = session.LastTrackPlayed.YoutubeVideoId;
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(videoId))
+                        {
+                            if (session.CurrentRadioHistory is null)
+                            {
+                                session.CurrentRadioHistory = new Dictionary<string, bool>();
+                            }
+                            if (!session.CurrentRadioHistory.ContainsKey(videoId))
+                            {
+                                session.CurrentRadioHistory.Add(videoId, true);
+                            }
+
+                            nextToPrefetch = await LavalinkController.getNextRadioTrack(Program.AudioService, videoId, session.CurrentRadioHistory);
+                        }
+                    }
+
+                    if (nextToPrefetch is null || token.IsCancellationRequested)
+                        return;
+
+                    if (nextToPrefetch.Track is null && !string.IsNullOrWhiteSpace(nextToPrefetch.Url))
+                    {
+                        string realAudioURL = await YoutubeController.getAudioRealUrl(nextToPrefetch.Url);
+                        if (!string.IsNullOrWhiteSpace(realAudioURL) && !token.IsCancellationRequested)
+                        {
+                            nextToPrefetch.Track = await LavalinkController.loadLavalinkTrack(realAudioURL, Program.AudioService, TrackSearchMode.None);
+                        }
+                    }
+
+                    if (token.IsCancellationRequested) return;
+
+                    if (nextToPrefetch.Track is not null)
+                    {
+                        session.PrefetchedNextTrack = nextToPrefetch;
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"Prefetch error on server {serverId}: {ex.Message}");
+                }
+            }, token);
+        }
+
+        private Task HandleTrackException(object? sender, TrackExceptionEventArgs e)
+        {
+            ulong serverId = e.Player.GuildId;
+            if (perServerSession.TryGetValue(serverId, out var session) &&
+                ReferenceEquals(GetPlayer(serverId), e.Player) && !session.IsPlayingJoinAudio &&
+                !session.IsSkipped && !string.IsNullOrWhiteSpace(session.LastTrackPlayed?.YoutubeVideoId) &&
+                session.LastTrackPlayed.Track?.Identifier == e.Track.Identifier)
+            {
+                session.ResumePosition = e.Player.Position?.Position ?? session.ResumePosition;
+                session.PlaybackFailed = true;
+                Console.WriteLine($"Playback failed on guild {serverId} for {session.LastTrackPlayed.YoutubeVideoId} at {session.ResumePosition}.");
+            }
+
+            return Task.CompletedTask;
+        }
+
+        private async Task<bool> TryResumePlayback(QueuedLavalinkPlayer player, ulong serverId, LavalinkVoiceSession session)
+        {
+            var lastTrack = session.LastTrackPlayed;
+            if (lastTrack is null || lastTrack.Track is null)
+                return false;
+
+            bool CanResume()
+            {
+                return !session.IsSkipped && player.CurrentTrack is null &&
+                    ReferenceEquals(GetPlayer(serverId), player) &&
+                    perServerSession.TryGetValue(serverId, out var currentSession) &&
+                    ReferenceEquals(currentSession, session) && ReferenceEquals(session.LastTrackPlayed, lastTrack);
+            }
+
+            session.IsStartingPlayback = true;
+            try
+            {
+                while (session.PlaybackRetries < MaxPlaybackRetries && CanResume())
+                {
+                    session.PlaybackRetries++;
+                    try
+                    {
+                        bool preferAlternative = session.PlaybackRetries == MaxPlaybackRetries;
+                        string realAudioURL = await YoutubeController.getAudioRealUrl(lastTrack.Url, preferAlternative);
+                        if (!CanResume())
+                            return false;
+
+                        var track = await LavalinkController.loadLavalinkTrack(realAudioURL, Program.AudioService, TrackSearchMode.None);
+                        if (track is null)
+                            continue;
+
+                        if (!CanResume())
+                            return false;
+
+                        var position = track.IsSeekable ? session.ResumePosition : TimeSpan.Zero;
+                        lastTrack.Track = track;
+                        session.PlaybackFailed = false;
+                        Console.WriteLine($"Retry {session.PlaybackRetries}/{MaxPlaybackRetries} on guild {serverId} for {lastTrack.YoutubeVideoId} at {position}, itag {YoutubeController.GetItag(realAudioURL)}.");
+                        await player.PlayAsync(track, new TrackPlayProperties { StartPosition = position });
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        session.PlaybackFailed = true;
+                        Console.WriteLine($"Playback retry failed on guild {serverId} for {lastTrack.YoutubeVideoId}: {ex.GetType().Name}");
+                    }
+                }
+
+                return false;
+            }
+            finally
+            {
+                session.IsStartingPlayback = false;
             }
         }
 
@@ -551,6 +802,11 @@ namespace Gargabot.Commands
                 {
                     while (perServerSession.TryGetValue(serverId, out currentSession) && ReferenceEquals(currentSession, session) && activePlayers.TryGetValue(serverId, out currentPlayer) && ReferenceEquals(currentPlayer, player) && (player.CurrentTrack is not null || session.IsPaused))
                     {
+                        if (!session.PlaybackFailed && player.Position is { } position)
+                        {
+                            session.ResumePosition = position.Position;
+                        }
+
                         await Task.Delay(500);
                     }
 
@@ -600,9 +856,22 @@ namespace Gargabot.Commands
                 return;
             }
 
+            bool failed = session.PlaybackFailed;
+            if (failed)
+            {
+                if (await TryResumePlayback(player, serverId, session))
+                    return;
+
+                if (!perServerSession.TryGetValue(serverId, out var current) || !ReferenceEquals(current, session) ||
+                    !ReferenceEquals(GetPlayer(serverId), player) || player.CurrentTrack is not null)
+                    return;
+
+                session.PlaybackFailed = false;
+            }
+
             session.IsPlayingJoinAudio = false;
 
-            if (session.Loop)
+            if (session.Loop && !failed && !session.IsSkipped)
             {
                 if (session.LastTrackPlayed is null)
                 {
@@ -621,6 +890,33 @@ namespace Gargabot.Commands
                 if (session.CurrentRadioHistory is null)
                 {
                     session.CurrentRadioHistory = new Dictionary<string, bool>();
+                }
+
+                if (session.PrefetchTask is not null && !session.PrefetchTask.IsCompleted)
+                {
+                    try
+                    {
+                        await session.PrefetchTask.WaitAsync(TimeSpan.FromSeconds(3));
+                    }
+                    catch { }
+                }
+
+                if (session.PrefetchedNextTrack is not null)
+                {
+                    var prefetched = session.PrefetchedNextTrack;
+                    session.PrefetchedNextTrack = null;
+
+                    if (!string.IsNullOrWhiteSpace(prefetched.YoutubeVideoId))
+                    {
+                        if (!session.CurrentRadioHistory.ContainsKey(prefetched.YoutubeVideoId))
+                        {
+                            session.CurrentRadioHistory.Add(prefetched.YoutubeVideoId, true);
+                        }
+                    }
+
+                    session.Queue.AddLast(prefetched);
+                    await PlayNextTrack(player, serverId, session.CallerTextChannelId, false);
+                    return;
                 }
 
                 string videoId = session.RadioSeedVideoId ?? "";
@@ -678,9 +974,13 @@ namespace Gargabot.Commands
                     {
                         result = await LavalinkController.getNextRadioTrack(Program.AudioService, videoId, session.CurrentRadioHistory);
                     }
-                    else if (session.ArtistRadioMode && !string.IsNullOrWhiteSpace(session.ArtistRadioArtistId))
+                    else if (session.ArtistRadioMode)
                     {
-                        result = await LavalinkController.getNextArtistRadioTrack(Program.AudioService, videoId, session.ArtistRadioArtistId, session.CurrentRadioHistory);
+                        result = await LavalinkController.getNextArtistRadioTrackFromPool(Program.AudioService, session);
+                        if (result is null && !string.IsNullOrWhiteSpace(session.ArtistRadioArtistId))
+                        {
+                            result = await LavalinkController.getNextArtistRadioTrack(Program.AudioService, videoId, session.ArtistRadioArtistId, session.CurrentRadioHistory);
+                        }
                     }
 
                     if (!perServerSession.TryGetValue(serverId, out var currentSession) || !ReferenceEquals(currentSession, session))
@@ -785,6 +1085,14 @@ namespace Gargabot.Commands
                 perServerSession[serverId].CurrentRadioHistory!.Clear();
                 perServerSession[serverId].RadioSeedVideoId = null;
                 perServerSession[serverId].RadioMode = false;
+                perServerSession[serverId].PrefetchedNextTrack = null;
+                try
+                {
+                    perServerSession[serverId].PrefetchCts?.Cancel();
+                    perServerSession[serverId].PrefetchCts?.Dispose();
+                    perServerSession[serverId].PrefetchCts = null;
+                }
+                catch { }
 
                 await channel.SendMessageAsync(CustomEmbedBuilder.CreateEmbed(messageManager.GetMessage(Message.RADIO_MODE_DISABLED)));
                 return;
@@ -819,6 +1127,7 @@ namespace Gargabot.Commands
             perServerSession[serverId].RadioMode = true;
 
             await channel.SendMessageAsync(CustomEmbedBuilder.CreateEmbed(messageManager.GetMessage(Message.RADIO_MODE_ENABLED)));
+            TriggerPrefetch(player, serverId, channel.Id);
         }
 
         [Command("resume")]
@@ -1091,10 +1400,12 @@ namespace Gargabot.Commands
                 return;
             }
 
-            if (player.CurrentTrack is not null)
+            if (player.CurrentTrack is not null || perServerSession[serverId].PlaybackFailed)
             {
+                perServerSession[serverId].IsSkipped = true;
                 perServerSession[serverId].IsPaused = false;
-                await player.StopAsync();
+                if (player.CurrentTrack is not null)
+                    await player.StopAsync();
 
                 if (!perServerSession[serverId].IsPlayingJoinAudio)
                 {
@@ -1488,7 +1799,18 @@ namespace Gargabot.Commands
         {
             if (perServerSession.ContainsKey(serverId))
             {
+                try
+                {
+                    perServerSession[serverId].PrefetchCts?.Cancel();
+                    perServerSession[serverId].PrefetchCts?.Dispose();
+                }
+                catch { }
+
                 perServerSession[serverId].Queue.Clear();
+                perServerSession[serverId].ArtistRadioTrackPool.Clear();
+                perServerSession[serverId].PlayedArtistTracks.Clear();
+                perServerSession[serverId].ExistingArtistTrackTitles.Clear();
+                perServerSession[serverId].PrefetchedNextTrack = null;
                 perServerSession[serverId].RadioMode = false;
                 perServerSession[serverId].ArtistRadioMode = false;
                 perServerSession.Remove(serverId);
@@ -1500,6 +1822,9 @@ namespace Gargabot.Commands
 
         private async Task DisconnectFromVoiceChannel(QueuedLavalinkPlayer player, DiscordChannel channel, ulong serverId)
         {
+            if (perServerSession.TryGetValue(serverId, out var session))
+                session.IsSkipped = true;
+
             await player.DisconnectAsync();
             CleanupSession(serverId);
 

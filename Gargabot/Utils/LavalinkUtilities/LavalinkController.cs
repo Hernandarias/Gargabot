@@ -1,4 +1,5 @@
-﻿using Gargabot.Parameters;
+using Gargabot.AudioSessions;
+using Gargabot.Parameters;
 using Gargabot.Utils.DeezerUtils;
 using Gargabot.Utils.Spotify;
 using Gargabot.Utils.SpotifyUtils;
@@ -45,8 +46,109 @@ namespace Gargabot.Utils.LavalinkUtilities
             return nlt;
         }
 
+        public static async Task<NewLavalinkTrack?> getNextArtistRadioTrackFromPool(IAudioService audioService, LavalinkVoiceSession session)
+        {
+            var botParams = BotParameters.LoadFromJson(BotParameters.GetAppSettingsPath());
+
+            while (true)
+            {
+                SpotifyTrack? spotifyTrack = null;
+
+                lock (session.ArtistRadioTrackPool)
+                {
+                    if (session.ArtistRadioTrackPool.Count == 0 && session.PlayedArtistTracks.Count > 0)
+                    {
+                        int skipRecent = Math.Min(15, session.PlayedArtistTracks.Count / 2);
+                        var candidates = session.PlayedArtistTracks.Take(Math.Max(1, session.PlayedArtistTracks.Count - skipRecent)).ToList();
+
+                        Random rng = new Random();
+                        int n = candidates.Count;
+                        while (n > 1)
+                        {
+                            n--;
+                            int k = rng.Next(n + 1);
+                            (candidates[k], candidates[n]) = (candidates[n], candidates[k]);
+                        }
+
+                        session.ArtistRadioTrackPool.AddRange(candidates);
+                    }
+
+                    if (session.ArtistRadioTrackPool.Count > 0)
+                    {
+                        spotifyTrack = session.ArtistRadioTrackPool[0];
+                        session.ArtistRadioTrackPool.RemoveAt(0);
+                        session.PlayedArtistTracks.Add(spotifyTrack);
+                    }
+                }
+
+                if (spotifyTrack is null)
+                    break;
+
+                string query = !string.IsNullOrEmpty(spotifyTrack.FullTitle)
+                    ? spotifyTrack.FullTitle.Replace("¡]", " ")
+                    : spotifyTrack.Title;
+
+                // Build clean "Song Artist" query without album suffix for better YTM ATV hits
+                string ytmQuery = query;
+                if (!string.IsNullOrEmpty(spotifyTrack.FullTitle) && spotifyTrack.FullTitle.Contains("¡]"))
+                {
+                    var parts = spotifyTrack.FullTitle.Split("¡]");
+                    if (parts.Length >= 2)
+                    {
+                        ytmQuery = $"{parts[0].Trim()} {parts[1].Trim()}";
+                    }
+                }
+
+                // 1. Prefer official YouTube Music audio track (ATV) directly
+                string ytMusicUrl = await YoutubeMusicController.getYoutubeMusicUrlFromQuery(ytmQuery, onlyAtv: true);
+
+                // 2. Fallback to Spotify ISRC -> YouTube auto-generated (- Topic) track
+                if (string.IsNullOrEmpty(ytMusicUrl) && botParams.useSpotify && botParams.spotifyCredentials is not null && !string.IsNullOrWhiteSpace(spotifyTrack.Url))
+                {
+                    var sutils = new SpotifyController(botParams.spotifyCredentials);
+                    string spotifyId = sutils.GetTrackId(spotifyTrack.Url);
+                    if (!string.IsNullOrEmpty(spotifyId))
+                    {
+                        string isrc = await sutils.GetTrackISRC(spotifyId);
+                        if (!string.IsNullOrEmpty(isrc))
+                        {
+                            ytMusicUrl = await YoutubeMusicController.getYoutubeMusicUrlFromISRC(isrc);
+                        }
+                    }
+                }
+
+                // 3. Fallback to any YTMusic result
+                if (string.IsNullOrEmpty(ytMusicUrl))
+                {
+                    ytMusicUrl = await YoutubeMusicController.getYoutubeMusicUrlFromQuery(ytmQuery);
+                }
+
+                YoutubeVideo ytVideo = !string.IsNullOrEmpty(ytMusicUrl)
+                    ? await YoutubeController.getVideoInfo(ytMusicUrl)
+                    : null!;
+
+                // 4. Last resort: regular YouTube search
+                if (ytVideo is null || string.IsNullOrWhiteSpace(ytVideo.Url))
+                {
+                    ytVideo = await YoutubeController.getFromQuery(ytmQuery);
+                }
+
+                if (ytVideo is not null && !string.IsNullOrWhiteSpace(ytVideo.Url) && !string.IsNullOrWhiteSpace(ytVideo.Id))
+                {
+                    var nlt = new NewLavalinkTrack(ytVideo.Title, ytVideo.Url, ytVideo.Thumbnail, ytVideo.Duration);
+                    nlt.YoutubeVideoId = ytVideo.Id;
+                    nlt.SpotifyTrackId = spotifyTrack.Url;
+                    nlt.FullTitle = spotifyTrack.FullTitle;
+                    return nlt;
+                }
+            }
+
+            return null;
+        }
+
         public static async Task<Tuple<List<NewLavalinkTrack>, bool>> loadLavalinkTrack(IAudioService audioService, string search, bool musicTrack, int currentQueueCount)
         {
+            search = search.Trim();
             var botParams = BotParameters.LoadFromJson(BotParameters.GetAppSettingsPath());
             var nltList = new List<NewLavalinkTrack>();
             bool queueLimitReached = false;
@@ -218,7 +320,14 @@ namespace Gargabot.Utils.LavalinkUtilities
                                 ytMusicUrl = await YoutubeMusicController.getYoutubeMusicUrlFromQuery(search);
                             }
 
-                            ytVideo = await YoutubeController.getVideoInfo(ytMusicUrl);
+                            ytVideo = !string.IsNullOrEmpty(ytMusicUrl)
+                                ? await YoutubeController.getVideoInfo(ytMusicUrl)
+                                : null!;
+
+                            if (ytVideo is null)
+                            {
+                                ytVideo = await YoutubeController.getFromQuery(search);
+                            }
                         }
                         else
                         {

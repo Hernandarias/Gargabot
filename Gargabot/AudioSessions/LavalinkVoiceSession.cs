@@ -1,5 +1,6 @@
-﻿using DSharpPlus.CommandsNext;
+using DSharpPlus.CommandsNext;
 using Gargabot.Utils.LavalinkUtilities;
+using Gargabot.Utils.SpotifyUtils;
 
 namespace Gargabot.AudioSessions
 {
@@ -38,5 +39,19 @@ namespace Gargabot.AudioSessions
 
         public CommandContext? RadioSelectionCommandContext { get; set; }
 
+        // Artist Radio pool and playback state
+        public List<SpotifyTrack> ArtistRadioTrackPool { get; set; } = new();
+        public List<SpotifyTrack> PlayedArtistTracks { get; set; } = new();
+        public HashSet<string> ExistingArtistTrackTitles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public bool LoadingMoreArtistTracks { get; set; } = false;
+
+        public bool PlaybackFailed { get; set; }
+        public int PlaybackRetries { get; set; }
+        public TimeSpan ResumePosition { get; set; }
+
+        // Prefetch state
+        public NewLavalinkTrack? PrefetchedNextTrack { get; set; }
+        public Task? PrefetchTask { get; set; }
+        public CancellationTokenSource? PrefetchCts { get; set; }
     }
 }

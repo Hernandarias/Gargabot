@@ -1,4 +1,4 @@
-﻿using Gargabot.Parameters;
+using Gargabot.Parameters;
 using Gargabot.Utils.DeezerUtils;
 using Gargabot.Utils.Spotify;
 using System.Text.RegularExpressions;
@@ -20,75 +20,90 @@ namespace Gargabot.Utils.Youtube
             return client;
         }
 
+        private static string extractBestYoutubeMusicVideoId(string page, bool onlyAtv = false)
+        {
+            if (string.IsNullOrWhiteSpace(page))
+                return "";
+
+            string unescaped = Regex.Unescape(page);
+
+            // 1. Prefer official Audio Track Video (MUSIC_VIDEO_TYPE_ATV = Auto-generated YouTube Music song)
+            var atvMatch = Regex.Match(unescaped, "\"videoId\":\"([A-Za-z0-9_-]{11})\"(?:(?!\"videoId\").){0,350}?\"musicVideoType\":\"MUSIC_VIDEO_TYPE_ATV\"");
+            if (atvMatch.Success)
+                return atvMatch.Groups[1].Value.Trim();
+
+            if (onlyAtv)
+                return "";
+
+            // 2. Fallback to any non-podcast music video (OMV / UGC)
+            var musicVideoMatch = Regex.Match(unescaped, "\"videoId\":\"([A-Za-z0-9_-]{11})\"(?:(?!\"videoId\").){0,350}?\"musicVideoType\":\"(?!MUSIC_VIDEO_TYPE_PODCAST_EPISODE)[^\"]+\"");
+            if (musicVideoMatch.Success)
+                return musicVideoMatch.Groups[1].Value.Trim();
+
+            // 3. Fallback to queueTarget or first videoId
+            var queueMatch = Regex.Match(unescaped, "\"queueTarget\":.*?\"videoId\":\"([A-Za-z0-9_-]{11})\"");
+            if (queueMatch.Success)
+                return queueMatch.Groups[1].Value.Trim();
+
+            var anyMatch = Regex.Match(unescaped, "\"videoId\":\"([A-Za-z0-9_-]{11})\"");
+            return anyMatch.Success ? anyMatch.Groups[1].Value.Trim() : "";
+        }
+
         public static async Task<string> getYoutubeMusicUrlFromCompleteTrackName(string search, bool secondTry)
         {
             string url = "";
 
-            //This checks the Youtube Music search page to get the song url. This is not an easy task because Youtube Music sends the info in a pretty weird way, so we check the gotten the track's title and redo the task up to 3 times to get as close as we can to the actual url.
-
             try
             {
+                string cleanQuery = search.Replace("¡]", " ").Trim();
+                string expectedTitle = search.Contains("¡]")
+                    ? search.Substring(0, search.IndexOf("¡]")).Trim()
+                    : cleanQuery;
 
-                string page = await getYotubeMusicSearchPage(search);
+                string page = await getYotubeMusicSearchPage(cleanQuery);
+                if (string.IsNullOrWhiteSpace(page))
+                    return "";
 
-                //First videoId in the page (usually a music video)
-                var videoIdMatch = Regex.Match(Regex.Unescape(page), "\"videoId\":\"(.*?)\"");
-                if (videoIdMatch.Success)
+                string unescaped = Regex.Unescape(page);
+
+                // First check best ATV / music video match from current YTMusic search structure
+                string bestVideoId = extractBestYoutubeMusicVideoId(page);
+                if (!string.IsNullOrEmpty(bestVideoId))
                 {
-                    url = buildUrl(videoIdMatch.Groups[1].Value.Trim());
-                    if (await YoutubeController.checkIfTitlesMatch(search.Substring(0, search.IndexOf("¡]")-1), url))
+                    url = buildUrl(bestVideoId);
+                    if (await YoutubeController.checkIfTitlesMatch(expectedTitle, url))
                     {
                         return url;
                     }
                 }
 
-                //First videoId after musicShelfRenderer (tends to be the correct one)
-                var trackIdMatch = Regex.Match(Regex.Unescape(page), "musicShelfRenderer.*?\"musicVideoType\":\"(?!MUSIC_VIDEO_TYPE_PODCAST_EPISODE).*?\".*?\"videoId\":\"(.*?)\"");
-                url = buildUrl(trackIdMatch.Groups[1].Value.Trim());
-                if (await YoutubeController.checkIfTitlesMatch(search.Substring(0, search.IndexOf("¡]") - 1), url))
+                // Check album playlist if present and title didn't match exactly
+                var playlistMatch = Regex.Match(unescaped, "\"watchPlaylistEndpoint.*?\"playlistId\":\"(.*?)\"");
+                if (playlistMatch.Success && !string.IsNullOrWhiteSpace(playlistMatch.Groups[1].Value))
                 {
-                    return url;
-                }
-                else
-                {
-                    //First playlistId in the page (tends to be the album, but we check it only if the previous check is incorrect because, again, it is usually correct)
-                    var playlistMatch = Regex.Match(Regex.Unescape(page), "\"watchPlaylistEndpoint.*?\"playlistId\":\"(.*?)\"");
-                    if (playlistMatch.Success)
+                    string auxUrl = await YoutubeController.checkIfPlaylistHasTrack(expectedTitle, buildPlaylistUrl(playlistMatch.Groups[1].Value.Trim()));
+                    if (!string.IsNullOrEmpty(auxUrl))
                     {
-                        string auxUrl = await YoutubeController.checkIfPlaylistHasTrack(search.Substring(0, search.IndexOf("¡]") - 1), buildPlaylistUrl(playlistMatch.Groups[1].Value.Trim()));   
-                        if (auxUrl != "")
-                        {
-                            return auxUrl;
-                        }
-                        else
-                        {
-                            if(!secondTry)
-                            {
-                                string newUrl=await getYoutubeMusicUrlFromCompleteTrackName(search.Substring(0, search.LastIndexOf("¡]") - 1), true);
-                                if (newUrl != "")
-                                {
-                                    return newUrl;
-                                }
-                                else
-                                {
-                                    return url;
-                                }
-                            }
-                            else
-                            {
-                                return "";
-                            }
-                        }
+                        return auxUrl;
                     }
                 }
 
+                if (!secondTry && search.Contains("¡]") && search.LastIndexOf("¡]") > search.IndexOf("¡]"))
+                {
+                    string shorterSearch = search.Substring(0, search.LastIndexOf("¡]")).Trim();
+                    string newUrl = await getYoutubeMusicUrlFromCompleteTrackName(shorterSearch, true);
+                    if (!string.IsNullOrEmpty(newUrl))
+                    {
+                        return newUrl;
+                    }
+                }
+
+                return url;
             }
             catch
             {
-                url = "";
+                return "";
             }
-            return url;
-
         }
 
         public static async Task<string> getYoutubeMusicUrlFromISRC(string isrc)
@@ -98,65 +113,50 @@ namespace Gargabot.Utils.Youtube
             {
                 YoutubeClient yc = _youtube;
                 var searchResults = await yc.Search.GetVideosAsync(isrc);
-                if (searchResults.Count() > 0)
+                int checkedCount = 0;
+                foreach (var result in searchResults)
                 {
-                    var video = await yc.Videos.GetAsync(searchResults.First().Url);
-                    if (video.Description.Trim().EndsWith("Auto-generated by YouTube."))
+                    if (checkedCount >= 5)
+                        break;
+                    checkedCount++;
+
+                    var video = await yc.Videos.GetAsync(result.Url);
+                    if (video.Description.Trim().EndsWith("Auto-generated by YouTube.") ||
+                        video.Author.ChannelTitle.EndsWith(" - Topic", StringComparison.OrdinalIgnoreCase))
                     {
                         url = buildUrl(video.Id);
+                        break;
                     }
                 }
             }
             catch { }
-           
-            return url;
 
+            return url;
         }
 
-        public static async Task<string> getYoutubeMusicUrlFromQuery(string search)
+        public static async Task<string> getYoutubeMusicUrlFromQuery(string search, bool onlyAtv = false)
         {
             try
             {
-                string page = await getYotubeMusicSearchPage(search);
-                var trackIdMatch = Regex.Match(Regex.Unescape(page), "\"queueTarget\":.*?\"(videoId)\":\"(.*?)\"");
-                if (trackIdMatch.Success)
-                {
-                    
-                    if(await YoutubeController.checkIfVideoIsAutogeneratedByYoutube(buildUrl(trackIdMatch.Groups[2].Value.Trim())))
-                    {
-                        return buildUrl(trackIdMatch.Groups[2].Value.Trim());
-                    }
-                    else
-                    {
-                        trackIdMatch = Regex.Match(Regex.Unescape(page), "musicShelfRenderer.*?\"musicVideoType\":\"(?!MUSIC_VIDEO_TYPE_PODCAST_EPISODE).*?\".*?\"videoId\":\"(.*?)\"");
-                        if (trackIdMatch.Success)
-                        {
-                            return buildUrl(trackIdMatch.Groups[1].Value.Trim());
-                        }
-                        else
-                        {
-                            return "";
-                        }
-                    }   
-
-                }
-                else
-                {
+                string cleanSearch = search.Trim();
+                if (string.IsNullOrWhiteSpace(cleanSearch))
                     return "";
-                }
+
+                string page = await getYotubeMusicSearchPage(cleanSearch);
+                string videoId = extractBestYoutubeMusicVideoId(page, onlyAtv);
+                return string.IsNullOrEmpty(videoId) ? "" : buildUrl(videoId);
             }
             catch
             {
                 return "";
             }
-
         }
 
         public static async Task<string> getYotubeMusicSearchPage(string search)
         {
             try
             {
-                return await _http.GetStringAsync($"https://music.youtube.com/search?q={Uri.EscapeDataString(search)}");
+                return await _http.GetStringAsync($"https://music.youtube.com/search?q={Uri.EscapeDataString(search.Trim())}");
             }
             catch
             {
@@ -194,37 +194,44 @@ namespace Gargabot.Utils.Youtube
 
                         if (videos[index].Id != videoId && !history.ContainsKey(videos[index].Id))
                         {
-                            var video = await yc.Videos.GetAsync(videos[index].Url);
-
-                            if (video.Description.Trim().EndsWith("Auto-generated by YouTube."))
+                            try
                             {
-                                recommendationUrl = buildUrl(video.Id);
+                                var video = await yc.Videos.GetAsync(videos[index].Url);
+
+                                if (video != null && video.Description.Trim().EndsWith("Auto-generated by YouTube."))
+                                {
+                                    recommendationUrl = buildUrl(video.Id);
+                                    break;
+                                }
+                                else if (video != null)
+                                {
+                                    try
+                                    {
+                                        DeezerTrack dt = await DeezerController.GetTrackFromQueryAsync(video.Title.Substring(0, Math.Min(80, video.Title.Length)));
+                                        if (!string.IsNullOrEmpty(dt.Isrc))
+                                            recommendationUrl = await getYoutubeMusicUrlFromISRC(dt.Isrc);
+
+                                        if (string.IsNullOrEmpty(recommendationUrl) && !string.IsNullOrEmpty(dt.FullTitle))
+                                            recommendationUrl = await getYoutubeMusicUrlFromCompleteTrackName(dt.FullTitle, false);
+
+                                        if (string.IsNullOrEmpty(recommendationUrl))
+                                            recommendationUrl = await getYoutubeMusicUrlFromQuery(video.Title.Substring(0, Math.Min(80, video.Title.Length)), onlyAtv: true);
+                                    }
+                                    catch { }
+
+                                    if (string.IsNullOrEmpty(recommendationUrl) || history.ContainsKey(getVideoIdFromUrl(recommendationUrl)))
+                                    {
+                                        recommendationUrl = buildUrl(video.Id);
+                                    }
+
+                                    break;
+                                }
+                            }
+                            catch
+                            {
+                                recommendationUrl = buildUrl(videos[index].Id);
                                 break;
                             }
-                            else
-                            {
-                                DeezerTrack dt = await DeezerController.GetTrackFromQueryAsync(video.Title.Substring(0, Math.Min(80, video.Title.Length)));
-                                if(!string.IsNullOrEmpty(dt.Isrc))
-                                    recommendationUrl = await getYoutubeMusicUrlFromISRC(dt.Isrc);
-
-                                if (string.IsNullOrEmpty(recommendationUrl))
-                                {
-                                    if(!string.IsNullOrEmpty(dt.FullTitle))
-                                        recommendationUrl = await getYoutubeMusicUrlFromCompleteTrackName(dt.FullTitle, false);
-
-                                    if(string.IsNullOrEmpty(recommendationUrl))
-                                        recommendationUrl = await getYoutubeMusicUrlFromCompleteTrackName(video.Title.Substring(0, Math.Min(80, video.Title.Length)), false);
-
-                                }
-                                if (string.IsNullOrEmpty(recommendationUrl) || history.ContainsKey(getVideoIdFromUrl(recommendationUrl)))
-                                {
-                                    recommendationUrl = "";
-                                    continue;
-                                }
-
-                                break;
-                            }
-
                         }
                     }
                     if (string.IsNullOrEmpty(recommendationUrl))

@@ -20,7 +20,7 @@ namespace Gargabot.Utils
 
         public static bool matchYoutubeUrl(string input)
         {
-            Regex regex = new Regex(@"^(https?://)?(www\.)?(youtube\.com|youtu\.be|music\.youtube\.com)/(watch\?v=[A-Za-z0-9_-]{11}(&(?!(list=))[A-Za-z0-9_-]+=[A-Za-z0-9_%]*)*|shorts/[A-Za-z0-9_-]{11})$");
+            Regex regex = new Regex(@"^(https?://)?(www\.|m\.)?(youtube\.com|music\.youtube\.com)/(watch\?v=[A-Za-z0-9_-]{11}(&(?!(list=))[A-Za-z0-9_-]+=[A-Za-z0-9_%-]*)*|shorts/[A-Za-z0-9_-]{11}(\?.*)?)$|^(https?://)?(www\.)?youtu\.be/[A-Za-z0-9_-]{11}(\?.*)?$");
             return regex.IsMatch(input);
         }
 
@@ -74,7 +74,7 @@ namespace Gargabot.Utils
             string videoId = string.Empty;
             if (input.Contains("youtube.com/shorts/"))
             {
-                videoId = uri.AbsolutePath.Replace("/shorts/", "");
+                videoId = uri.AbsolutePath.Replace("/shorts/", "").Trim('/');
             }
             else if (uri.Host.Contains("youtube.com"))
             {

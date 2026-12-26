@@ -1,4 +1,4 @@
-﻿using Gargabot.Exceptions;
+using Gargabot.Exceptions;
 using Gargabot.Utils.LavalinkUtilities;
 using Gargabot.Utils.Spotify;
 using Newtonsoft.Json;
@@ -16,20 +16,33 @@ namespace Gargabot.Parameters
         public SpotifyCredentials ?spotifyCredentials { get;  set; }
         public bool allowJoinAudio { get; set; }
         public List<string> ?joinAudiosList { get; set; }
-        public static BotParameters LoadFromJson(string filePath)
-        {
-            if (!File.Exists(filePath))
-                throw new ParametersFileNotFound();
+        private static BotParameters? _cachedInstance;
+        private static readonly object _lock = new object();
 
-            var json = File.ReadAllText(filePath);
-            try
+        public static BotParameters LoadFromJson(string filePath, bool reload = false)
+        {
+            if (!reload && _cachedInstance != null)
+                return _cachedInstance;
+
+            lock (_lock)
             {
-                return JsonConvert.DeserializeObject<BotParameters>(json)!;
+                if (!reload && _cachedInstance != null)
+                    return _cachedInstance;
+
+                if (!File.Exists(filePath))
+                    throw new ParametersFileNotFound();
+
+                var json = File.ReadAllText(filePath);
+                try
+                {
+                    _cachedInstance = JsonConvert.DeserializeObject<BotParameters>(json)!;
+                    return _cachedInstance;
+                }
+                catch
+                {
+                    throw new InvalidParametersFormat();
+                }           
             }
-            catch
-            {
-                throw new InvalidParametersFormat();
-            }           
         }
 
         public bool IsComplete()

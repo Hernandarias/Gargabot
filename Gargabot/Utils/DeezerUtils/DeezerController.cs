@@ -71,7 +71,7 @@ namespace Gargabot.Utils.DeezerUtils
 
             string sanitizedTitle = Regex.Replace(title, @"\([^()]*\)|\[[^\[\]]*\]", "");
 
-            sanitizedTitle = Regex.Replace(sanitizedTitle, @"[^a-zA-Z0-9\s]", "");
+            sanitizedTitle = Regex.Replace(sanitizedTitle, @"[^\p{L}\p{N}\s]", "");
 
             sanitizedTitle = Regex.Replace(sanitizedTitle, @"\s+", " ").Trim();
 

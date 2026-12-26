@@ -8,19 +8,25 @@ namespace Gargabot.Utils.Youtube
 {
     public static class YoutubeController
     {
-        private static readonly YoutubeClient _youtube = new YoutubeClient();
+        private static readonly object _clientLock = new();
+        private static volatile YoutubeClient _youtube = new YoutubeClient();
 
         public static async Task<YoutubeVideo> getVideoInfo(string url)
         {
+            if (string.IsNullOrWhiteSpace(url))
+                return null!;
+
             try
             {
                 YoutubeClient yc = _youtube;
                 var video = await yc.Videos.GetAsync(url);
-                YoutubeVideo yv = new YoutubeVideo(video.Title, url, video.Thumbnails[0].Url, video.Duration.ToString()!, video.Author.ChannelTitle, video.Engagement.ViewCount.ToString(), video.Id);
+                string thumbnail = video.Thumbnails.FirstOrDefault()?.Url ?? "";
+                YoutubeVideo yv = new YoutubeVideo(video.Title, url, thumbnail, video.Duration.ToString()!, video.Author.ChannelTitle, video.Engagement.ViewCount.ToString(), video.Id);
                 return yv;
             }
-            catch
+            catch (Exception ex)
             {
+                Console.WriteLine($"Error in YoutubeController.getVideoInfo({url}): {ex.Message}");
                 return null!;
             }
         }
@@ -76,30 +82,79 @@ namespace Gargabot.Utils.Youtube
 
         public static async Task<YoutubeVideo> getFromQuery(string query)
         {
-            var youtube = _youtube;
-            int aux = 0;
-            await foreach (VideoSearchResult result in youtube.Search.GetResultsAsync(query))
+            if (string.IsNullOrWhiteSpace(query))
+                return null!;
+
+            try
             {
-                aux++;
-                YoutubeVideo yv = new YoutubeVideo(result.Title, result.Url, result.Thumbnails[0].Url, result.Duration.ToString()!, result.Author.ChannelTitle, 0.ToString(), result.Id);
-                return yv;
+                var youtube = _youtube;
+                await foreach (VideoSearchResult result in youtube.Search.GetVideosAsync(query.Trim()))
+                {
+                    string thumbnail = result.Thumbnails.FirstOrDefault()?.Url ?? "";
+                    YoutubeVideo yv = new YoutubeVideo(result.Title, result.Url, thumbnail, result.Duration.ToString()!, result.Author.ChannelTitle, 0.ToString(), result.Id);
+                    return yv;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error in YoutubeController.getFromQuery({query}): {ex.Message}");
             }
             return null!;
         }
 
-        public static async Task<string> getAudioRealUrl(string url)
+        internal static string? GetItag(string url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                return null;
+
+            return System.Web.HttpUtility.ParseQueryString(uri.Query)["itag"];
+        }
+
+        internal static int GetAudioPriority(string url, bool preferAlternative)
+        {
+            return GetItag(url) switch
+            {
+                "140" => preferAlternative ? 1 : 0,
+                "250" => preferAlternative ? 0 : 1,
+                _ => 2
+            };
+        }
+
+        public static async Task<string> getAudioRealUrl(string url, bool preferAlternative = false)
         {
             YoutubeClient youtube = _youtube;
-            var streamManifest = await youtube.Videos.Streams.GetManifestAsync(url);
-            AudioOnlyStreamInfo streamInfo;
+            StreamManifest streamManifest;
             try
             {
-                streamInfo = (AudioOnlyStreamInfo)streamManifest.GetAudioOnlyStreams().GetWithHighestBitrate();
+                streamManifest = await youtube.Videos.Streams.GetManifestAsync(url);
             }
-            catch
+            catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
             {
-                streamInfo = streamManifest.GetAudioOnlyStreams().OrderByDescending(x => x.Bitrate).Skip(1).FirstOrDefault()!;
+                lock (_clientLock)
+                {
+                    // A concurrent request may have already replaced the rejected client.
+                    if (ReferenceEquals(_youtube, youtube))
+                    {
+                        _youtube = new YoutubeClient();
+                        Console.WriteLine("YouTube returned HTTP 403. Resetting the client for the next request.");
+                    }
+                }
+                throw;
             }
+
+            IStreamInfo? streamInfo = streamManifest.GetAudioOnlyStreams()
+                .Where(x => !string.IsNullOrWhiteSpace(x.Url))
+                .OrderBy(x => GetAudioPriority(x.Url, preferAlternative))
+                .ThenByDescending(x => x.IsAudioLanguageDefault == true)
+                .ThenByDescending(x => x.Bitrate)
+                .FirstOrDefault()
+                ?? (IStreamInfo?)streamManifest.GetMuxedStreams().OrderByDescending(x => x.Bitrate).FirstOrDefault();
+
+            if (streamInfo is null || string.IsNullOrWhiteSpace(streamInfo.Url))
+            {
+                throw new Exception($"No playable audio stream found for {url}");
+            }
+
             return streamInfo.Url;
         }
 
